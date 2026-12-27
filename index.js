@@ -2,6 +2,9 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { MongoClient } from 'mongodb';
 
 const app = express();
@@ -9,6 +12,13 @@ const port = process.env.PORT || 5000;
 
 const mongoUri = process.env.MONGODB_URI;
 const imgbbApiKey = process.env.IMGBB_API_KEY || process.env.IMGBB_KEY;
+const jwtSecret = process.env.JWT_SECRET;
+const betterAuthUrl = process.env.BETTER_AUTH_URL || 'http://localhost:3000';
+const jwks = createRemoteJWKSet(new URL(`${betterAuthUrl}/api/auth/jwks`));
+
+if (!jwtSecret) {
+  console.warn('Warning: JWT_SECRET is not set in .env');
+}
 
 const client = new MongoClient(mongoUri);
 
@@ -22,15 +32,24 @@ const upload = multer({
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
-let booksCollection;
+let db;
+
+async function getDb() {
+  if (!db) {
+    await client.connect();
+    db = client.db('booknook');
+  }
+  return db;
+}
 
 async function getBooksCollection() {
-  if (!booksCollection) {
-    await client.connect();
-    const db = client.db('booknook');
-    booksCollection = db.collection('books');
-  }
-  return booksCollection;
+  const database = await getDb();
+  return database.collection('books');
+}
+
+async function getUsersCollection() {
+  const database = await getDb();
+  return database.collection('users');
 }
 
 app.get('/', (req, res) => {
@@ -76,8 +95,46 @@ async function uploadToImgBB(base64Image) {
   return result.data.display_url || result.data.url;
 }
 
-// POST /books — Add a new book (supports multipart file upload or base64/URL image)
-app.post('/books', upload.single('image'), async (req, res) => {
+async function verifyJWT(req, res, next) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ message: 'Unauthorized: No token provided' });
+  }
+
+  const token = authHeader.split(' ')[1];
+
+  // Try BetterAuth JWKS verification first
+  try {
+    const { payload } = await jwtVerify(token, jwks);
+    req.user = {
+      id: payload.sub || payload.id,
+      name: payload.name,
+      email: payload.email,
+    };
+    return next();
+  } catch {
+    // Fallback to symmetric JWT_SECRET verification
+  }
+
+  if (!jwtSecret) {
+    return res
+      .status(403)
+      .json({ message: 'Forbidden: Invalid or expired token' });
+  }
+
+  try {
+    const decoded = jwt.verify(token, jwtSecret);
+    req.user = decoded;
+    return next();
+  } catch {
+    return res
+      .status(403)
+      .json({ message: 'Forbidden: Invalid or expired token' });
+  }
+}
+
+// POST /books — Add a new book (Protected by JWT; supports file upload via ImgBB)
+app.post('/books', verifyJWT, upload.single('image'), async (req, res) => {
   try {
     const {
       title,
@@ -90,18 +147,21 @@ app.post('/books', upload.single('image'), async (req, res) => {
       totalCopies,
     } = req.body ?? {};
 
+    const resolvedName = userName || req.user?.name;
+    const resolvedEmail = userEmail || req.user?.email;
+
     if (
       !title ||
       !author ||
       !category ||
       (!req.file && !image) ||
       !description ||
-      !userName ||
-      !userEmail
+      !resolvedName ||
+      !resolvedEmail
     ) {
       return res.status(400).json({
         message:
-          'All fields are required: title, author, category, image, description, userName, userEmail',
+          'All fields are required: title, author, category, image, description',
       });
     }
 
@@ -136,8 +196,8 @@ app.post('/books', upload.single('image'), async (req, res) => {
       category,
       image: imageUrl,
       description: String(description).trim(),
-      userName: String(userName).trim(),
-      userEmail: String(userEmail).trim(),
+      userName: String(resolvedName).trim(),
+      userEmail: String(resolvedEmail).trim(),
       totalCopies: parsedCopies,
       createdAt: new Date(),
     };
@@ -152,6 +212,200 @@ app.post('/books', upload.single('image'), async (req, res) => {
   } catch (error) {
     console.error('Error adding book:', error);
     res.status(500).json({ message: 'Failed to add book' });
+  }
+});
+
+// POST /auth/register — Register a new user (supports photo file upload via ImgBB)
+app.post('/auth/register', upload.single('photo'), async (req, res) => {
+  try {
+    const { name, email, photoUrl, password } = req.body ?? {};
+
+    if (!name || !email || !password) {
+      return res.status(400).json({
+        message: 'Name, email, and password are required',
+      });
+    }
+
+    const hasUpper = /[A-Z]/.test(password);
+    const hasLower = /[a-z]/.test(password);
+    if (!hasUpper || !hasLower || password.length < 6) {
+      return res.status(400).json({
+        message:
+          'Password must include an uppercase letter, a lowercase letter, and be at least 6 characters long',
+      });
+    }
+
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const usersCollection = await getUsersCollection();
+    const existingUser = await usersCollection.findOne({
+      email: normalizedEmail,
+    });
+
+    if (existingUser) {
+      return res.status(409).json({
+        message: 'An account with this email already exists',
+      });
+    }
+
+    let uploadedPhotoUrl = '';
+    if (req.file) {
+      const base64 = req.file.buffer.toString('base64');
+      uploadedPhotoUrl = await uploadToImgBB(base64);
+    } else if (typeof photoUrl === 'string' && photoUrl.trim()) {
+      uploadedPhotoUrl = photoUrl.trim();
+    }
+
+    const passwordHash = await bcrypt.hash(password, 10);
+    const newUser = {
+      name: String(name).trim(),
+      email: normalizedEmail,
+      photoUrl: uploadedPhotoUrl,
+      passwordHash,
+      createdAt: new Date(),
+    };
+
+    const result = await usersCollection.insertOne(newUser);
+
+    res.status(201).json({
+      message: 'Registration successful! Please login.',
+      user: {
+        id: result.insertedId,
+        name: newUser.name,
+        email: newUser.email,
+        photoUrl: newUser.photoUrl,
+      },
+    });
+  } catch (error) {
+    console.error('Error registering user:', error);
+    res.status(500).json({ message: error.message || 'Failed to register user' });
+  }
+});
+
+// GET /auth/me — Verify JWT and return current user
+app.get('/auth/me', verifyJWT, async (req, res) => {
+  try {
+    const usersCollection = await getUsersCollection();
+    const user = await usersCollection.findOne(
+      { email: req.user.email },
+      { projection: { passwordHash: 0 } }
+    );
+
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    res.status(200).json({
+      user: {
+        id: user._id.toString(),
+        name: user.name,
+        email: user.email,
+        photoUrl: user.photoUrl || '',
+      },
+    });
+  } catch (error) {
+    console.error('Error verifying user:', error);
+    res.status(500).json({ message: 'Failed to verify user' });
+  }
+});
+
+// POST /auth/login — Authenticate user and return JWT
+app.post('/auth/login', async (req, res) => {
+  try {
+    const { email, password } = req.body ?? {};
+
+    if (!email || !password) {
+      return res.status(400).json({
+        message: 'Email and password are required',
+      });
+    }
+
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const usersCollection = await getUsersCollection();
+    const user = await usersCollection.findOne({ email: normalizedEmail });
+
+    if (!user) {
+      return res.status(401).json({ message: 'Invalid email or password' });
+    }
+
+    const isMatch = await bcrypt.compare(password, user.passwordHash);
+    if (!isMatch) {
+      return res.status(401).json({ message: 'Invalid email or password' });
+    }
+
+    const payload = {
+      id: user._id.toString(),
+      name: user.name,
+      email: user.email,
+    };
+
+    const token = jwt.sign(payload, jwtSecret, { expiresIn: '7d' });
+
+    res.status(200).json({
+      message: 'Login successful',
+      token,
+      user: {
+        id: user._id.toString(),
+        name: user.name,
+        email: user.email,
+        photoUrl: user.photoUrl || '',
+      },
+    });
+  } catch (error) {
+    console.error('Error logging in:', error);
+    res.status(500).json({ message: 'Failed to login' });
+  }
+});
+
+// POST /auth/google — Issue JWT for BetterAuth Google-authenticated users
+app.post('/auth/google', async (req, res) => {
+  try {
+    if (!jwtSecret) {
+      return res
+        .status(500)
+        .json({ message: 'Server configuration error: JWT_SECRET is missing' });
+    }
+
+    const { name, email, photoUrl } = req.body ?? {};
+    if (!email) {
+      return res.status(400).json({ message: 'Email is required' });
+    }
+
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const usersCollection = await getUsersCollection();
+
+    let user = await usersCollection.findOne({ email: normalizedEmail });
+    if (!user) {
+      const newUser = {
+        name: name ? String(name).trim() : normalizedEmail.split('@')[0],
+        email: normalizedEmail,
+        photoUrl: photoUrl ? String(photoUrl).trim() : '',
+        provider: 'google',
+        createdAt: new Date(),
+      };
+      const result = await usersCollection.insertOne(newUser);
+      user = { _id: result.insertedId, ...newUser };
+    }
+
+    const payload = {
+      id: user._id.toString(),
+      name: user.name,
+      email: user.email,
+    };
+
+    const token = jwt.sign(payload, jwtSecret, { expiresIn: '7d' });
+
+    res.status(200).json({
+      token,
+      user: {
+        id: user._id.toString(),
+        name: user.name,
+        email: user.email,
+        photoUrl: user.photoUrl || photoUrl || '',
+      },
+    });
+  } catch (error) {
+    console.error('Error issuing Google JWT:', error);
+    res.status(500).json({ message: 'Failed to authenticate Google user' });
   }
 });
 
