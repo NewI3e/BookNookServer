@@ -5,7 +5,7 @@ import multer from 'multer';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
-import { MongoClient } from 'mongodb';
+import { MongoClient, ObjectId } from 'mongodb';
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -13,7 +13,7 @@ const port = process.env.PORT || 5000;
 const mongoUri = process.env.MONGODB_URI;
 const imgbbApiKey = process.env.IMGBB_API_KEY || process.env.IMGBB_KEY;
 const jwtSecret = process.env.JWT_SECRET;
-const betterAuthUrl = process.env.BETTER_AUTH_URL || 'http://localhost:3000';
+const betterAuthUrl = process.env.BETTER_AUTH_URL ;
 const jwks = createRemoteJWKSet(new URL(`${betterAuthUrl}/api/auth/jwks`));
 
 if (!jwtSecret) {
@@ -56,12 +56,20 @@ app.get('/', (req, res) => {
   res.json({ status: 'ok', message: 'BookNook Server is running' });
 });
 
-// GET /books — Public route: get all books 
+// GET /books — Public route: get all books (supports optional ?email= filter)
 app.get('/books', async (req, res) => {
   try {
     const collection = await getBooksCollection();
+    const { email } = req.query;
 
-    const books = await collection.find({}).toArray();
+    const filter = {};
+    if (email) {
+      filter.userEmail = {
+        $regex: new RegExp(`^${String(email).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
+      };
+    }
+
+    const books = await collection.find(filter).sort({ createdAt: -1 }).toArray();
 
     res.status(200).json(books);
   } catch (error) {
@@ -212,6 +220,115 @@ app.post('/books', verifyJWT, upload.single('image'), async (req, res) => {
   } catch (error) {
     console.error('Error adding book:', error);
     res.status(500).json({ message: 'Failed to add book' });
+  }
+});
+
+// PATCH /books/:id — Update a book owned by the logged-in user
+app.patch('/books/:id', verifyJWT, upload.single('image'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: 'Invalid book ID' });
+    }
+
+    const collection = await getBooksCollection();
+    const existingBook = await collection.findOne({ _id: new ObjectId(id) });
+
+    if (!existingBook) {
+      return res.status(404).json({ message: 'Book not found' });
+    }
+
+    if (
+      existingBook.userEmail?.toLowerCase() !== req.user?.email?.toLowerCase()
+    ) {
+      return res
+        .status(403)
+        .json({ message: 'Forbidden: You can only edit your own books' });
+    }
+
+    const { title, author, category, description, totalCopies, image } =
+      req.body ?? {};
+
+    const updates = {};
+    if (title !== undefined) updates.title = String(title).trim();
+    if (author !== undefined) updates.author = String(author).trim();
+    if (description !== undefined)
+      updates.description = String(description).trim();
+
+    if (category !== undefined) {
+      if (!ALLOWED_CATEGORIES.includes(category)) {
+        return res.status(400).json({
+          message: `Category must be one of: ${ALLOWED_CATEGORIES.join(', ')}`,
+        });
+      }
+      updates.category = category;
+    }
+
+    if (totalCopies !== undefined) {
+      const parsedCopies = Number(totalCopies);
+      if (Number.isNaN(parsedCopies) || parsedCopies < 0) {
+        return res
+          .status(400)
+          .json({ message: 'totalCopies must be a non-negative number' });
+      }
+      updates.totalCopies = parsedCopies;
+    }
+
+    if (req.file) {
+      const base64 = req.file.buffer.toString('base64');
+      updates.image = await uploadToImgBB(base64);
+    } else if (typeof image === 'string' && /^https?:\/\//i.test(image.trim())) {
+      updates.image = image.trim();
+    }
+
+    const updatedBook = await collection.findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { $set: updates },
+      { returnDocument: 'after' }
+    );
+
+    res.status(200).json({
+      message: 'Book updated successfully',
+      book: updatedBook,
+    });
+  } catch (error) {
+    console.error('Error updating book:', error);
+    res.status(500).json({ message: 'Failed to update book' });
+  }
+});
+
+// DELETE /books/:id — Delete a book owned by the logged-in user
+app.delete('/books/:id', verifyJWT, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: 'Invalid book ID' });
+    }
+
+    const collection = await getBooksCollection();
+    const existingBook = await collection.findOne({ _id: new ObjectId(id) });
+
+    if (!existingBook) {
+      return res.status(404).json({ message: 'Book not found' });
+    }
+
+    if (
+      existingBook.userEmail?.toLowerCase() !== req.user?.email?.toLowerCase()
+    ) {
+      return res
+        .status(403)
+        .json({ message: 'Forbidden: You can only delete your own books' });
+    }
+
+    await collection.deleteOne({ _id: new ObjectId(id) });
+
+    res.status(200).json({
+      message: 'Book deleted successfully',
+      deletedId: id,
+    });
+  } catch (error) {
+    console.error('Error deleting book:', error);
+    res.status(500).json({ message: 'Failed to delete book' });
   }
 });
 
