@@ -575,7 +575,7 @@ app.get('/profile', verifyJWT, async (req, res) => {
   }
 });
 
-// PATCH /profile — Update logged-in user's profile (supports photo upload via ImgBB)
+// PATCH /profile — Update logged-in user's profile
 app.patch(
   '/profile',
   verifyJWT,
