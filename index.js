@@ -52,15 +52,20 @@ async function getUsersCollection() {
   return database.collection('users');
 }
 
+async function getBorrowsCollection() {
+  const database = await getDb();
+  return database.collection('borrows');
+}
+
 app.get('/', (req, res) => {
   res.json({ status: 'ok', message: 'BookNook Server is running' });
 });
 
-// GET /books — Public route: get all books (supports optional ?email= filter)
+// GET /books — Public route: get all books (supports optional ?email= and ?limit=)
 app.get('/books', async (req, res) => {
   try {
     const collection = await getBooksCollection();
-    const { email } = req.query;
+    const { email, limit } = req.query;
 
     const filter = {};
     if (email) {
@@ -69,7 +74,14 @@ app.get('/books', async (req, res) => {
       };
     }
 
-    const books = await collection.find(filter).sort({ createdAt: -1 }).toArray();
+    let cursor = collection.find(filter).sort({ createdAt: -1 });
+
+    const parsedLimit = Number.parseInt(String(limit), 10);
+    if (!Number.isNaN(parsedLimit) && parsedLimit > 0) {
+      cursor = cursor.limit(parsedLimit);
+    }
+
+    const books = await cursor.toArray();
 
     res.status(200).json(books);
   } catch (error) {
@@ -102,6 +114,8 @@ async function uploadToImgBB(base64Image) {
 
   return result.data.display_url || result.data.url;
 }
+
+
 
 async function verifyJWT(req, res, next) {
   const authHeader = req.headers.authorization;
@@ -297,6 +311,10 @@ app.patch('/books/:id', verifyJWT, upload.single('image'), async (req, res) => {
   }
 });
 
+
+
+
+
 // DELETE /books/:id — Delete a book owned by the logged-in user
 app.delete('/books/:id', verifyJWT, async (req, res) => {
   try {
@@ -331,6 +349,186 @@ app.delete('/books/:id', verifyJWT, async (req, res) => {
     res.status(500).json({ message: 'Failed to delete book' });
   }
 });
+
+// GET /books/:id — Get a single book by ID
+app.get('/books/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: 'Invalid book ID' });
+    }
+
+    const collection = await getBooksCollection();
+    const book = await collection.findOne({ _id: new ObjectId(id) });
+
+    if (!book) {
+      return res.status(404).json({ message: 'Book not found' });
+    }
+
+    res.status(200).json(book);
+  } catch (error) {
+    console.error('Error fetching book details:', error);
+    res.status(500).json({ message: 'Failed to fetch book details' });
+  }
+});
+
+// POST /borrows — Borrow a book (Protected by JWT; prevents double borrow & decrements copies)
+app.post('/borrows', verifyJWT, async (req, res) => {
+  try {
+    const { bookId, returnDate } = req.body ?? {};
+
+    if (!bookId || !ObjectId.isValid(bookId)) {
+      return res.status(400).json({ message: 'Valid bookId is required' });
+    }
+
+    const userEmail = String(req.user?.email || '').trim().toLowerCase();
+    const userName = String(req.user?.name || '').trim();
+
+    if (!userEmail) {
+      return res.status(401).json({ message: 'Unauthorized user' });
+    }
+
+    const borrowsCollection = await getBorrowsCollection();
+    const booksCollection = await getBooksCollection();
+
+    // Prevent borrowing the same book twice at the same time
+    const alreadyBorrowed = await borrowsCollection.findOne({
+      bookId: String(bookId),
+      userEmail,
+    });
+
+    if (alreadyBorrowed) {
+      return res.status(409).json({
+        message: 'You have already borrowed this book. Return it first.',
+      });
+    }
+
+    // Atomically decrement totalCopies only if > 0
+    const updatedBook = await booksCollection.findOneAndUpdate(
+      { _id: new ObjectId(bookId), totalCopies: { $gt: 0 } },
+      { $inc: { totalCopies: -1 } },
+      { returnDocument: 'after' }
+    );
+
+    if (!updatedBook) {
+      const exists = await booksCollection.findOne({ _id: new ObjectId(bookId) });
+      if (!exists) {
+        return res.status(404).json({ message: 'Book not found' });
+      }
+      return res.status(400).json({
+        message: 'This book is currently not available',
+      });
+    }
+
+    const borrowDate = new Date();
+    const parsedReturnDate = returnDate
+      ? new Date(returnDate)
+      : new Date(borrowDate.getTime() + 10 * 24 * 60 * 60 * 1000);
+
+    const newBorrow = {
+      bookId: String(bookId),
+      bookTitle: updatedBook.title,
+      bookImage: updatedBook.image,
+      userName,
+      userEmail,
+      borrowDate,
+      returnDate: parsedReturnDate,
+    };
+
+    const result = await borrowsCollection.insertOne(newBorrow);
+
+    res.status(201).json({
+      message: 'Book borrowed successfully',
+      borrow: { _id: result.insertedId, ...newBorrow },
+      totalCopies: updatedBook.totalCopies,
+    });
+  } catch (error) {
+    console.error('Error borrowing book:', error);
+    res.status(500).json({ message: 'Failed to borrow book' });
+  }
+});
+
+// GET /borrows — Get borrows for the logged-in user (Protected by JWT)
+app.get('/borrows', verifyJWT, async (req, res) => {
+  try {
+    const userEmail = String(req.user?.email || '').trim().toLowerCase();
+    const borrowsCollection = await getBorrowsCollection();
+
+    const borrows = await borrowsCollection
+      .find({ userEmail })
+      .sort({ borrowDate: -1 })
+      .toArray();
+
+    res.status(200).json(borrows);
+  } catch (error) {
+    console.error('Error fetching borrows:', error);
+    res.status(500).json({ message: 'Failed to fetch borrows' });
+  }
+});
+
+// DELETE /borrows/:id — Return a borrowed book & increment copies (Protected by JWT)
+app.delete('/borrows/:id', verifyJWT, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ message: 'Invalid borrow ID' });
+    }
+
+    const userEmail = String(req.user?.email || '').trim().toLowerCase();
+    const borrowsCollection = await getBorrowsCollection();
+    const existingBorrow = await borrowsCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!existingBorrow) {
+      return res.status(404).json({ message: 'Borrow record not found' });
+    }
+
+    if (existingBorrow.userEmail?.toLowerCase() !== userEmail) {
+      return res
+        .status(403)
+        .json({ message: 'Forbidden: You can only return your own borrows' });
+    }
+
+    await borrowsCollection.deleteOne({ _id: new ObjectId(id) });
+
+    if (ObjectId.isValid(existingBorrow.bookId)) {
+      const booksCollection = await getBooksCollection();
+      await booksCollection.updateOne(
+        { _id: new ObjectId(existingBorrow.bookId) },
+        { $inc: { totalCopies: 1 } }
+      );
+    }
+
+    res.status(200).json({
+      message: 'Book returned successfully',
+      deletedId: id,
+    });
+  } catch (error) {
+    console.error('Error returning book:', error);
+    res.status(500).json({ message: 'Failed to return book' });
+  }
+});
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 // POST /auth/register — Register a new user (supports photo file upload via ImgBB)
 app.post('/auth/register', upload.single('photo'), async (req, res) => {
