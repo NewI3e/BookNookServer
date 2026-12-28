@@ -466,7 +466,7 @@ app.get('/borrows', verifyJWT, async (req, res) => {
   }
 });
 
-// DELETE /borrows/:id — Return a borrowed book & increment copies (Protected by JWT)
+// DELETE /borrows/:id 
 app.delete('/borrows/:id', verifyJWT, async (req, res) => {
   try {
     const { id } = req.params;
