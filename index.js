@@ -500,6 +500,12 @@ app.delete('/borrows/:id', verifyJWT, async (req, res) => {
       );
     }
 
+    const usersCollection = await getUsersCollection();
+    await usersCollection.updateOne(
+      { email: userEmail },
+      { $inc: { returnedCount: 1 } }
+    );
+
     res.status(200).json({
       message: 'Book returned successfully',
       deletedId: id,
@@ -509,6 +515,119 @@ app.delete('/borrows/:id', verifyJWT, async (req, res) => {
     res.status(500).json({ message: 'Failed to return book' });
   }
 });
+
+// GET /profile — Get logged-in user's profile and library activity stats
+app.get('/profile', verifyJWT, async (req, res) => {
+  try {
+    const userEmail = String(req.user?.email || '').trim().toLowerCase();
+    if (!userEmail) {
+      return res.status(401).json({ message: 'Unauthorized user' });
+    }
+
+    const usersCollection = await getUsersCollection();
+    const booksCollection = await getBooksCollection();
+    const borrowsCollection = await getBorrowsCollection();
+
+    let user = await usersCollection.findOne(
+      { email: userEmail },
+      { projection: { passwordHash: 0 } }
+    );
+
+    if (!user) {
+      const newUser = {
+        name: req.user?.name || userEmail.split('@')[0],
+        email: userEmail,
+        photoUrl: '',
+        returnedCount: 0,
+        createdAt: new Date(),
+      };
+      const inserted = await usersCollection.insertOne(newUser);
+      user = { _id: inserted.insertedId, ...newUser };
+    }
+
+    const emailRegex = new RegExp(
+      `^${userEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`,
+      'i'
+    );
+
+    const [sharedCount, borrowedCount] = await Promise.all([
+      booksCollection.countDocuments({ userEmail: { $regex: emailRegex } }),
+      borrowsCollection.countDocuments({ userEmail }),
+    ]);
+
+    res.status(200).json({
+      user: {
+        id: user._id.toString(),
+        name: user.name || '',
+        email: user.email,
+        photoUrl: user.photoUrl || '',
+        createdAt: user.createdAt || new Date(),
+      },
+      stats: {
+        shared: sharedCount,
+        borrowed: borrowedCount,
+        returned: user.returnedCount ?? 0,
+      },
+    });
+  } catch (error) {
+    console.error('Error fetching profile:', error);
+    res.status(500).json({ message: 'Failed to load profile' });
+  }
+});
+
+// PATCH /profile — Update logged-in user's profile (supports photo upload via ImgBB)
+app.patch(
+  '/profile',
+  verifyJWT,
+  upload.single('photo'),
+  async (req, res) => {
+    try {
+      const userEmail = String(req.user?.email || '').trim().toLowerCase();
+      if (!userEmail) {
+        return res.status(401).json({ message: 'Unauthorized user' });
+      }
+
+      const { name } = req.body ?? {};
+      if (!name || !String(name).trim()) {
+        return res.status(400).json({ message: 'Full name is required' });
+      }
+
+      const updates = {
+        name: String(name).trim(),
+      };
+
+      if (req.file) {
+        const base64 = req.file.buffer.toString('base64');
+        updates.photoUrl = await uploadToImgBB(base64);
+      }
+
+      const usersCollection = await getUsersCollection();
+      const updatedUser = await usersCollection.findOneAndUpdate(
+        { email: userEmail },
+        { $set: updates },
+        { returnDocument: 'after', projection: { passwordHash: 0 } }
+      );
+
+      if (!updatedUser) {
+        return res.status(404).json({ message: 'User not found' });
+      }
+
+      res.status(200).json({
+        message: 'Profile updated successfully',
+        user: {
+          id: updatedUser._id.toString(),
+          name: updatedUser.name,
+          email: updatedUser.email,
+          photoUrl: updatedUser.photoUrl || '',
+          createdAt: updatedUser.createdAt,
+        },
+      });
+    } catch (error) {
+      console.error('Error updating profile:', error);
+      res.status(500).json({ message: 'Failed to update profile' });
+    }
+  }
+);
 
 
 
